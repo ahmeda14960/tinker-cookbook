@@ -88,3 +88,33 @@ Or use this BibTeX citation:
   url = {https://thinkingmachines.ai/tinker/},
 }
 ```
+
+## Reproducing Published Results
+
+To reproduce the Qwen3-8B math reasoning result (0.76-0.77 accuracy on MATH):
+```bash
+uv run python -m tinker_cookbook.recipes.math_rl.train \
+  env=math \
+  model_name="Qwen/Qwen3-8B" \
+  group_size=16 \
+  groups_per_batch=64 \
+  learning_rate=2e-5 \
+  max_tokens=512 \
+  wandb_project=marin \
+  wandb_name="ahmed_qwen3_repro"
+```
+
+To run a quick test with limited steps (e.g., 30 steps):
+```bash
+uv run python -m tinker_cookbook.recipes.math_rl.train \
+  env=math \
+  model_name="meta-llama/Llama-3.1-8B-Instruct" \
+  group_size=8 \
+  groups_per_batch=32 \
+  learning_rate=2e-5 \
+  max_tokens=512 \
+  eval_every=1 \
+  wandb_project=tinker \
+  wandb_name="math_llama3_8b_instruct_baseline" \
+  max_steps=30
+```
