@@ -7,14 +7,12 @@ import io
 import logging
 import os
 import time
-from contextlib import contextmanager
-from typing import Any, Callable, Iterator, List, Literal, Sequence
+from typing import Any, Callable, List, Literal, Sequence, Iterator
 
 import chz
 import numpy as np
 import tinker
 import torch
-
 from tinker_cookbook import checkpoint_utils
 from tinker_cookbook.completers import TinkerTokenCompleter
 from tinker_cookbook.display import colorize_example
@@ -41,7 +39,9 @@ from tinker_cookbook.rl.types import (
 from tinker_cookbook.tokenizer_utils import Tokenizer
 from tinker_cookbook.utils import logtree, ml_log
 from tinker_cookbook.utils.misc_utils import safezip, split_list, timed
-from tinker_cookbook.utils.trace import scope, update_scope_context, trace_init
+from tinker_cookbook.utils.trace import scope, trace_init, get_scope_context
+from contextlib import contextmanager
+
 
 logger = logging.getLogger(__name__)
 
@@ -157,12 +157,82 @@ def remove_mask(datum: tinker.Datum) -> tinker.Datum:
 async def forward_backward(
     training_client: tinker.TrainingClient,
     batch_d: List[tinker.Datum],
-    loss_fn: Literal["importance_sampling", "ppo"],
+    loss_fn: Literal["importance_sampling", "ppo", "custom_importance_sampling"],
 ) -> List[torch.Tensor]:
     """Accumulate gradients on a minibatch of data"""
-    fwd_bwd_future = await training_client.forward_backward_async(
-        list(map(remove_mask, batch_d)), loss_fn=loss_fn
-    )
+    if loss_fn == "custom_importance_sampling":
+        if not batch_d:
+            raise ValueError("custom_importance_sampling received an empty batch")
+
+        # Strip fields unsupported by cross_entropy forward, but keep the needed data in a closure.
+        cached_inputs = []
+        clean_batch: list[tinker.Datum] = []
+        for datum in batch_d:
+            sampling_logprobs = datum.loss_fn_inputs["logprobs"].to_torch()
+            advantages = datum.loss_fn_inputs["advantages"].to_torch()
+            mask_td = datum.loss_fn_inputs.get("mask")
+            mask = mask_td.to_torch().float() if mask_td is not None else torch.ones_like(sampling_logprobs)
+            target_tokens_td = datum.loss_fn_inputs["target_tokens"]
+            target_tokens_t = target_tokens_td.to_torch()
+            weights_td = tinker.TensorData.from_torch(torch.ones_like(target_tokens_t, dtype=torch.float32))
+            cached_inputs.append((sampling_logprobs, advantages, mask))
+
+            clean_batch.append(
+                tinker.Datum(
+                    model_input=datum.model_input,
+                    loss_fn_inputs={
+                        "target_tokens": target_tokens_td,
+                        "weights": weights_td,
+                    },
+                )
+            )
+
+        def _custom_importance_sampling_loss(
+            _data: list[tinker.Datum], logprobs: list[torch.Tensor]
+        ) -> tuple[torch.Tensor, dict[str, float]]:
+            total_loss = torch.tensor(0.0, device=logprobs[0].device)
+            ratio_values: list[torch.Tensor] = []
+
+            for (sampling_logprobs, advantages, mask), target_logprobs in safezip(cached_inputs, logprobs):
+                sampling_logprobs = sampling_logprobs.to(device=target_logprobs.device)
+                advantages = advantages.to(device=target_logprobs.device)
+                mask_local = mask.to(device=target_logprobs.device)
+
+                seq_len = min(
+                    target_logprobs.shape[0],
+                    sampling_logprobs.shape[0],
+                    advantages.shape[0],
+                    mask_local.shape[0],
+                )
+                target_logprobs = target_logprobs[:seq_len]
+                sampling_logprobs = sampling_logprobs[:seq_len]
+                advantages = advantages[:seq_len]
+                mask_local = mask_local[:seq_len]
+
+                log_ratio = target_logprobs - sampling_logprobs
+                prob_ratio = torch.exp(log_ratio)
+                weighted_loss = -prob_ratio * advantages * mask_local
+                total_loss = total_loss + weighted_loss.sum()
+
+                action_mask = mask_local > 0
+                if action_mask.any():
+                    ratio_values.append(prob_ratio[action_mask])
+
+            metrics: dict[str, float] = {"importance_sampling_loss": float(total_loss.item())}
+            if ratio_values:
+                flat_ratios = torch.cat(ratio_values)
+                metrics["importance_sampling_ratio_mean"] = float(flat_ratios.mean().item())
+                metrics["importance_sampling_ratio_std"] = float(flat_ratios.std().item())
+
+            return total_loss, metrics
+
+        fwd_bwd_future = await training_client.forward_backward_custom_async(
+            clean_batch, _custom_importance_sampling_loss
+        )
+    else:
+        fwd_bwd_future = await training_client.forward_backward_async(
+            list(map(remove_mask, batch_d)), loss_fn=loss_fn
+        )
     fwd_bwd_result = await fwd_bwd_future.result_async()
 
     # Extract training logprobs from loss_fn_outputs
@@ -181,7 +251,7 @@ async def train_step(
     training_client: tinker.TrainingClient,
     learning_rate: float,
     num_substeps: int,
-    loss_fn: Literal["importance_sampling", "ppo"],
+    loss_fn: Literal["importance_sampling", "ppo", "custom_importance_sampling"],
 ) -> List[torch.Tensor]:
     """Train the model on collected trajectories."""
     batches_md = split_list(data_D, min(num_substeps, len(data_D)))
@@ -237,8 +307,8 @@ class Config:
     kl_penalty_coef: float = 0.0
     kl_discount_factor: float = 0.0
 
-    # Loss function to use for training: "importance_sampling" or "ppo"
-    loss_fn: Literal["importance_sampling", "ppo"] = "importance_sampling"
+    # Loss function to use for training
+    loss_fn: Literal["importance_sampling", "ppo", "custom_importance_sampling"] = "importance_sampling"
 
     # Number of optimizer steps per training iteration.
     # Useful for very large batch sizes.
@@ -254,6 +324,7 @@ class Config:
     remove_constant_reward_groups: bool = False
     eval_every: int = 20
     save_every: int = 20
+    max_steps: int | None = None
     load_checkpoint_path: str | None = None
 
     async_config: AsyncConfig | None = None
@@ -273,7 +344,7 @@ async def run_single_evaluation(evaluator, cfg, i_batch, sampling_client):
         scope_name=f"Running evaluation {ev_name} {i_batch}",
     ):
         eval_metrics = await evaluator(sampling_client)
-        return eval_metrics
+        return {f"test/{k}": v for k, v in eval_metrics.items()}
 
 
 @scope
@@ -809,7 +880,8 @@ async def do_train_step_streaming_and_get_sampling_client(
     # Number of groups per minibatch in each optimizer substep
     groups_per_minibatch = groups_per_substep // cfg.stream_minibatch_config.num_minibatches
 
-    update_scope_context({"step": i_batch})
+    context = get_scope_context()
+    context.attributes["step"] = i_batch
 
     metrics = {}
 
@@ -903,7 +975,8 @@ async def do_train_step_and_get_sampling_client(
     env_group_builders_P: Sequence[EnvGroupBuilder],
     trajectory_groups_P: list[TrajectoryGroup],
 ) -> tuple[tinker.SamplingClient, dict[str, Any]]:
-    update_scope_context({"step": i_batch})
+    context = get_scope_context()
+    context.attributes["step"] = i_batch
 
     metrics = {}
     data_D, prepare_minibatch_metrics = await prepare_minibatch(
@@ -1081,6 +1154,8 @@ async def main(
         evaluators.append(RLTestSetEvaluator(maybe_test_dataset, max_tokens=cfg.max_tokens))
 
     num_batches = len(dataset)
+    if cfg.max_steps is not None:
+        num_batches = min(num_batches, cfg.max_steps)
     logger.info(f"Will train on {num_batches} batches")
 
     # Training loop

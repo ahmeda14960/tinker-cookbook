@@ -53,13 +53,16 @@ class CLIConfig:
     # Checkpointing
     save_every: int = 20
 
+    # Training steps
+    max_steps: int | None = None  # If set, limit training to this many steps
+
     # Service configuration
     base_url: str | None = None
 
     behavior_if_log_dir_exists: cli_utils.LogdirBehavior = "ask"
 
     max_steps_off_policy: int | None = None
-    loss_fn: Literal["importance_sampling", "ppo"] = "importance_sampling"
+    loss_fn: Literal["importance_sampling", "ppo", "custom_importance_sampling"] = "importance_sampling"
 
 
 def get_dataset_builder(
@@ -136,6 +139,7 @@ async def cli_main(cli_config: CLIConfig):
         num_substeps=cli_config.num_substeps,
         eval_every=cli_config.eval_every,
         save_every=cli_config.save_every,
+        max_steps=cli_config.max_steps,
         async_config=AsyncConfig(
             max_steps_off_policy=cli_config.max_steps_off_policy,
             groups_per_batch=cli_config.groups_per_batch,
