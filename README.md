@@ -148,3 +148,19 @@ uv run python -m tinker_cookbook.recipes.math_rl.train \
   wandb_name="math_llama3_8b_instruct_baseline" \
   max_steps=30
 ```
+
+To run with limited steps and the custom importance sampler
+```bash
+uv run python -m tinker_cookbook.recipes.math_rl.train \
+  env=math \
+  model_name="meta-llama/Llama-3.1-8B-Instruct" \
+  group_size=8 \
+  groups_per_batch=32 \
+  learning_rate=2e-5 \
+  max_tokens=512 \
+  eval_every=1 \
+  wandb_project=tinker \
+  loss_fn=custom_importance_sampling \
+  wandb_name="math_llama3_8b_instruct_custom_is" \
+  max_steps=30
+```
