@@ -153,62 +153,6 @@ def remove_mask(datum: tinker.Datum) -> tinker.Datum:
     )
 
 
-def _custom_importance_sampling_loss(
-    data: list[tinker.Datum], logprobs: list[torch.Tensor]
-) -> tuple[torch.Tensor, dict[str, float]]:
-    """Custom importance-sampling policy gradient loss using Datum fields.
-
-    Expects each datum to carry:
-      - loss_fn_inputs["logprobs"]: behavior-policy logprobs (sampling)
-      - loss_fn_inputs["advantages"]: per-token advantages
-      - loss_fn_inputs["mask"]: optional 0/1 mask (prompt vs action tokens)
-    The provided `logprobs` argument is the learner logprobs for the same tokens.
-    """
-    if not data:
-        raise ValueError("custom_importance_sampling_loss received an empty batch")
-
-    total_loss = torch.tensor(0.0, device=logprobs[0].device)
-    ratio_values: list[torch.Tensor] = []
-
-    for datum, target_logprobs in safezip(data, logprobs):
-        sampling_logprobs = datum.loss_fn_inputs["logprobs"].to_torch().to(device=target_logprobs.device)
-        advantages = datum.loss_fn_inputs["advantages"].to_torch().to(device=target_logprobs.device)
-        mask_td = datum.loss_fn_inputs.get("mask")
-        mask = (
-            mask_td.to_torch().to(device=target_logprobs.device).float()
-            if mask_td is not None
-            else torch.ones_like(target_logprobs, dtype=torch.float32)
-        )
-
-        seq_len = min(
-            target_logprobs.shape[0],
-            sampling_logprobs.shape[0],
-            advantages.shape[0],
-            mask.shape[0],
-        )
-        target_logprobs = target_logprobs[:seq_len]
-        sampling_logprobs = sampling_logprobs[:seq_len]
-        advantages = advantages[:seq_len]
-        mask = mask[:seq_len]
-
-        log_ratio = target_logprobs - sampling_logprobs
-        prob_ratio = torch.exp(log_ratio)
-        weighted_loss = -prob_ratio * advantages * mask
-        total_loss = total_loss + weighted_loss.sum()
-
-        action_mask = mask > 0
-        if action_mask.any():
-            ratio_values.append(prob_ratio[action_mask])
-
-    metrics: dict[str, float] = {"importance_sampling_loss": float(total_loss.item())}
-    if ratio_values:
-        flat_ratios = torch.cat(ratio_values)
-        metrics["importance_sampling_ratio_mean"] = float(flat_ratios.mean().item())
-        metrics["importance_sampling_ratio_std"] = float(flat_ratios.std().item())
-
-    return total_loss, metrics
-
-
 @scope
 async def forward_backward(
     training_client: tinker.TrainingClient,
@@ -217,8 +161,73 @@ async def forward_backward(
 ) -> List[torch.Tensor]:
     """Accumulate gradients on a minibatch of data"""
     if loss_fn == "custom_importance_sampling":
+        if not batch_d:
+            raise ValueError("custom_importance_sampling received an empty batch")
+
+        # Strip fields unsupported by cross_entropy forward, but keep the needed data in a closure.
+        cached_inputs = []
+        clean_batch: list[tinker.Datum] = []
+        for datum in batch_d:
+            sampling_logprobs = datum.loss_fn_inputs["logprobs"].to_torch()
+            advantages = datum.loss_fn_inputs["advantages"].to_torch()
+            mask_td = datum.loss_fn_inputs.get("mask")
+            mask = mask_td.to_torch().float() if mask_td is not None else torch.ones_like(sampling_logprobs)
+            target_tokens_td = datum.loss_fn_inputs["target_tokens"]
+            target_tokens_t = target_tokens_td.to_torch()
+            weights_td = tinker.TensorData.from_torch(torch.ones_like(target_tokens_t, dtype=torch.float32))
+            cached_inputs.append((sampling_logprobs, advantages, mask))
+
+            clean_batch.append(
+                tinker.Datum(
+                    model_input=datum.model_input,
+                    loss_fn_inputs={
+                        "target_tokens": target_tokens_td,
+                        "weights": weights_td,
+                    },
+                )
+            )
+
+        def _custom_importance_sampling_loss(
+            _data: list[tinker.Datum], logprobs: list[torch.Tensor]
+        ) -> tuple[torch.Tensor, dict[str, float]]:
+            total_loss = torch.tensor(0.0, device=logprobs[0].device)
+            ratio_values: list[torch.Tensor] = []
+
+            for (sampling_logprobs, advantages, mask), target_logprobs in safezip(cached_inputs, logprobs):
+                sampling_logprobs = sampling_logprobs.to(device=target_logprobs.device)
+                advantages = advantages.to(device=target_logprobs.device)
+                mask_local = mask.to(device=target_logprobs.device)
+
+                seq_len = min(
+                    target_logprobs.shape[0],
+                    sampling_logprobs.shape[0],
+                    advantages.shape[0],
+                    mask_local.shape[0],
+                )
+                target_logprobs = target_logprobs[:seq_len]
+                sampling_logprobs = sampling_logprobs[:seq_len]
+                advantages = advantages[:seq_len]
+                mask_local = mask_local[:seq_len]
+
+                log_ratio = target_logprobs - sampling_logprobs
+                prob_ratio = torch.exp(log_ratio)
+                weighted_loss = -prob_ratio * advantages * mask_local
+                total_loss = total_loss + weighted_loss.sum()
+
+                action_mask = mask_local > 0
+                if action_mask.any():
+                    ratio_values.append(prob_ratio[action_mask])
+
+            metrics: dict[str, float] = {"importance_sampling_loss": float(total_loss.item())}
+            if ratio_values:
+                flat_ratios = torch.cat(ratio_values)
+                metrics["importance_sampling_ratio_mean"] = float(flat_ratios.mean().item())
+                metrics["importance_sampling_ratio_std"] = float(flat_ratios.std().item())
+
+            return total_loss, metrics
+
         fwd_bwd_future = await training_client.forward_backward_custom_async(
-            batch_d, _custom_importance_sampling_loss
+            clean_batch, _custom_importance_sampling_loss
         )
     else:
         fwd_bwd_future = await training_client.forward_backward_async(
